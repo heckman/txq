@@ -1,0 +1,350 @@
+#!/usr/bin/env zsh
+
+# requires: flock, rsync 3.2.3+, ssh, date (BSD or Linux)
+VERSION='0.1'
+USAGE='
+USAGE:
+  txq [COMMAND] [OPTIONS] [--] [ARGS]
+
+COMMANDS:
+  add [-i TO] SRC DEST   Add PAYLOAD to queue and start queue if idle.
+                         Inserts before position TO, or the end by default.
+  move FROM [TO]         Move payload at FROM to before TO (default: 1).
+  remove FROM            Remove payload at position FROM from queue.
+  list [-w]              List queue items, with details about each.
+  count                  Print number of items in queue.
+
+  stop                   Pause queue and immediately stop active transfer.
+  start [FROM]           Resume queue. If FROM is specified, the payload at
+                         position FROM is moved to 1 before starting.
+
+OPTIONS:
+  -i, --insert TO        Insert payload before position TO. (add)
+  -w, --watch            Live-updating view of the queue. (list) *UNIMPLEMENTED
+  --                     End option parsing.
+
+ALIASES:
+  The following short aliases are available: a (add), mv (move), rm (remove),
+  ls (list), and n (count).
+
+POSITIONS:
+  All FROM and TO values are 1-based positions in the queue. Insertions happen
+  before the specified TO position.
+
+  Position 1 is always the active transfer slot when the queue is running.
+  Moving a package into position 1 preempts the current transfer and starts
+  the new one; likewise, moving the package out of position 1 stops its
+  transfer and starts whichever package replaces it.
+
+'
+
+#  $STATE_DIR/
+#  ├── queue/
+#  │   ├── 1 -> ../jobs/a1b2c3d4
+#  │   ├── 2 -> ../jobs/e5f6g7h8
+#  │   └── 3 -> ../jobs/9i0j1k2l
+#  └── jobs/
+#      ├── a1b2c3d4/
+#      │   ├── payload -> /abs/path/to/my-package
+#      │   ├── destination  # eg:user@host:destination
+#      │   └── status -> $RUNTIME_DIR/status/a1b2c3d4 # actively downloading
+#      ├── e5f6g7h8/
+#      │   ├── payload -> /abs/path/to/another-package
+#      │   └── destination  # eg:user@host:destination
+#      └── e5f6g7h8/
+#          ├── payload -> /abs/path/to/yet-another-package
+#      │   ├── destination  # eg:user@host:destination
+#          └── status       # status only exists if rsync had been active
+#
+#  $RUNTIME_DIR/
+#  ├── status/
+#  │   └── a1b2c3d4  # live rsync status, should only be one active rsync
+#  └── lock
+#
+#  $AUTH_DIR/
+#  ├── id
+#  └── id.pub
+
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/txq
+JOBS_DIR=$STATE_DIR/jobs
+QUEUE_DIR=$STATE_DIR/queue
+
+RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp}/txq
+STATUS_DIR=$RUNTIME_DIR/status
+LOCK_FILE=$RUNTIME_DIR/lock
+
+AUTH_DIR=$HOME/.ssh/txq
+KEY_FILE=$AUTH_DIR/id_ed25519
+KNOWN_HOSTS_FILE=$AUTH_DIR/known_hosts
+
+mkdir -p $JOBS_DIR $QUEUE_DIR $STATUS_DIR $LOCK_DIR
+
+setopt extended_glob
+set -euo pipefail
+set -x
+
+rsync_options=(
+	--rsh="ssh -i ${(q)KEY_FILE} -o UserKnownHostsFile=${(q)KNOWN_HOSTS_FILE} -o BatchMode=yes"
+	--partial
+	--archive
+	--keep-dirlinks
+	--partial-dir=.incomplete
+	--delay-updates
+	--remove-source-files
+	--mkpath
+	--outbuf=N
+	--stats
+	--info=none,progress2,stats2
+)
+
+main(){
+	(($#)) || die NO_COMMAND
+	case $1 in
+	(--help|-h|help) print $USAGE; exit;;
+	(--version|version|-v) print $VERSION; exit;;
+	(--daemon) daemon $@;;
+	(add|a) add $@;;
+	(move|mv) move $@;;
+	(remove|rm) remove $@;;
+	(list|ls) list $@;;
+	(count|n) count $@;;
+	(start) start $@;;
+	(stop) stop $@;;
+	(*) die BAD_COMMAND $1
+	esac
+}
+
+typeset -A ERRORS=(
+	NO_COMMAND "2 Error: No command, try --help."
+	BAD_COMMAND "2 Error: '%s' is not a valid command, try --help."
+	BAD_INDEX "2 Error: Index '%s' is out of range."
+	NOT_ENOUGH_ARGUMENTS "2 Error: not enough arguments."
+	TOO_MANY_ARGUMENTS "2 Error: too many arguments."
+)
+
+die(){
+	local error="${ERRORS[$1]:-80 Error: Unknown Error}"
+	print -u2 -f "${error#* }\n" "${@:2}"
+	exit ${error%% *}
+}
+
+add(){
+	local position=-1
+	while ((#)) case $1 {
+		(--) shift; break;;
+		(-i|--insert|--index)
+			(( $# >= 2 )) || die BAD_INDEX ''
+			[[ $2 == (-|)<-> ]] || die BAD_INDEX $2
+			[[ $2 == -* ]] || position=$2
+			shift 2;;
+		(-*) die BAD_OPTION $1;;
+		(*) break;;
+	}
+	asssert_argc_min_max $# 2 2
+	local payload=$1 destination=$2
+	local job_dir=$JOBS_DIR/$(uuidgen)
+	mkdir $job_dir
+	ln -s -- ${payload:A} $job_dir/payload
+	print '  Queued  ' > $job_dir/status
+	add_to_queue $job_dir $position
+}
+
+move(){
+	asssert_argc_min_max $# 1 2
+	local link=$QUEUE_DIR/$1 to=${2-1}
+	[[ -L $link ]] || die BAD_INDEX $1
+	(( $to > 0 )) || die BAD_INDEX $to
+	local job_dir=${link:A}
+	rm -- $link
+	add_to_queue $job_dir $to
+}
+
+remove(){
+	asssert_argc_min_max $# 1 1
+	move $1 0
+}
+
+list(){
+	asssert_argc_min_max $# 0 0
+	local job_dir
+	local status_line=''
+	for job_dir ( $QUEUE_DIR/*(-/Nn:A) ) print_info_line $job_dir
+}
+
+print_info_line(){
+	local job_dir=$JOBS_DIR/${1:t}
+	local last_status=''
+	status_file=$job_dir/status
+	if [[ -f $status_file ]] {
+		last_status="$(awk '
+			BEGIN { RS = "[\r\n]+" }
+			NF { line = $0 }
+			END { print line }' $status_file
+		)"
+	}
+	payload=${${:-$job_dir/payload}:A}
+	destination=$(<$job_dir/destination)
+
+	printf "%-56s %s -> %s\n" "$last_status" $payload $destination
+}
+
+count(){
+	asssert_argc_min_max $# 0 0
+	local items=($QUEUE_DIR/*(N@))
+	print $#links
+}
+
+start(){
+	asssert_argc_min_max $# 0 1
+	((#==2)) && move $2
+	nohup $0 --daemon >/dev/null 2>&1 </dev/null &
+	exit 0
+}
+
+stop(){
+	asssert_argc_min_max $# 0 0
+	if [[ -r $PID_FILE ]] { kill $(<$PID_FILE) }
+}
+
+asssert_argc_min_max(){
+	(( $1 >= $2 )) || die NOT_ENOUGH_ARGUMENTS
+	(( $1 <= $3 )) || die TOO_MANY_ARGUMENTS
+}
+
+LOCK_FD=''
+
+lock() {
+	[[ -z $LOCK_FD ]] || return 1
+	exec {LOCK_FD}>"$LOCK_FILE" || return 1
+	flock -n $LOCK_FD || {
+		exec {LOCK_FD}>&-
+		unset LOCK_FD
+		return 1
+	}
+}
+
+unlock() {
+	[[ -n $LOCK_FD ]] || return 0
+	exec {LOCK_FD}>&-
+	unset LOCK_FD
+}
+
+daemon(){
+	RSYNC_PID=''
+	ACTIVE=''
+	STATUS=-1
+	lock || exit 0
+	trap daemon_cleanup EXIT INT TERM
+
+	JOB=$(get_job) || exit 0
+
+	local payload destination job_status_file runtime_status
+
+	payload=${${:-$JOB/payload}:A}
+	destination=$(<$JOB/destination)
+	runtime_status=$STATUS_DIR/${JOB:t}
+	job_status_file=$JOB/status
+	if [[ -f $job_status_file ! -L $job_status_file ]] {
+		mv $status_link $runtime_status
+	}
+	touch $runtime_status
+	ln -sf $runtime_status $status_link
+
+	rsync $RSYNC_OPTIONS $payload $destination > $runtime_status 2>&1 &
+	RSYNC_PID=$!
+
+	wait $RSYNC_PID
+	STATUS=$?
+	RSYNC_PID=''
+	((STATUS)) || tx_complete $payload_id
+}
+
+daemon_cleanup() {
+	if [[ -n $RSYNC_PID ]] { kill $RSYNC_PID 2>/dev/null }
+	stash_status_files $STATUS_DIR/*(N)
+	unlock
+	((STATUS)) || ${${(%):-%x}:A}
+}
+
+# move the specified runtime status files back to their jobs dirs
+stash_status_files() {
+	local status_file job_dir
+	for status_file  {
+		job_dir=$JOBS_DIR/${status_file:t}
+		if [[ -d $job_dir ]] {
+			mv $status_file $job_dir &&
+			mv $job_dir/${job_dir:t} $job_dir/status
+		} else {
+			rm $status_file # has no job
+		}
+	}
+}
+# move the specified runtime status file back it its job dir, if it exists.
+# $1 can be the job id, the job dir, or the runtime status file
+stash_status() {
+	((#)) || return 0
+	local status_file
+	status_file=$STATUS_DIR/${1:t}
+	[[ -f $status_file ]] || return 0
+	stash_status_files $status_file
+}
+
+# $1 can be the job id, the job dir, or the runtime status file
+tx_complete(){
+	local job=${1:t}
+	stash_status $job
+	archive_job $job
+	scrub_queue
+}
+
+normalize_queue(){
+	add_to_queue
+}
+
+add_to_queue(){
+	local new_job=${1-} position=${2--1}
+
+	if [[ -n $new_job ]] {
+		new_job=$JOBS_DIR/${new_job:t}
+	} else {
+		position=0
+	}
+
+	local jobs=( $QUEUE_DIR/*(-/Nn:A) )
+	local link
+	for link ( $QUEUE_DIR/*(N) ) rm -- $link
+
+	local job_dir index=0
+	for job_dir ( $jobs ) {
+		if ((position==++index)) {
+			ln -s -- $new_job $QUEUE_DIR/$((index++))
+		}
+		ln -s -- $job_dir $QUEUE_DIR/$index
+	}
+
+	if [[ -n $new_job ]] && (( position < 0 || position > index )) {
+		ln -s -- $new_job $QUEUE_DIR/$((++index))
+	}
+}
+
+remove_from_queue(){
+	local index=$QUEUE_DIR/$1
+	if [[ -L $index ]] { rm -- $index }
+	add_to_queue
+}
+
+archive_job(){
+	local job_dir=$JOBS_DIR/${1:t}
+	local job_id=${job_dir:t}
+	local outcome_=$2
+	mv $job_dir ${ARCHIVE_DIR}/$(date +%Y-%m%d_%H%M%z_${outcome}_${job_id})
+}
+
+get_job(){
+	local target=$QUEUE_DIR/${1-1}
+	if [[ -L $target ]] { print ${target:A} }
+}
+
+
+
+main "$@"
