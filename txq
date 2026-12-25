@@ -83,7 +83,7 @@ setopt extended_glob
 set -euo pipefail
 set -x
 
-rsync_options=(
+RSYNC_OPTIONS=(
 	--rsh="ssh -i ${(q)KEY_FILE} -o UserKnownHostsFile=${(q)KNOWN_HOSTS_FILE} -o BatchMode=yes"
 	--partial
 	--archive
@@ -94,23 +94,23 @@ rsync_options=(
 	--mkpath
 	--outbuf=N
 	--stats
-	--info=none,progress2,stats2
+	--info="none,progress2,stats2"
 )
 
 main(){
 	(($#)) || die NO_COMMAND
 	case $1 in
-	(--help|-h|help) print $USAGE; exit;;
-	(--version|version|-v) print $VERSION; exit;;
-	(--daemon) daemon $@;;
-	(add|a) add $@;;
-	(move|mv) move $@;;
-	(remove|rm) remove $@;;
-	(list|ls) list $@;;
-	(count|n) count $@;;
-	(start) start $@;;
-	(stop) stop $@;;
-	(*) die BAD_COMMAND $1
+			(--help|-h|help) print $USAGE; exit ;;
+			(--version|version|-v) print $VERSION; exit ;;
+			(--daemon) daemon $@ ;;
+			(add|a) add $@ ;;
+			(move|mv) move $@ ;;
+			(remove|rm) remove $@ ;;
+			(list|ls) list $@ ;;
+			(count|n) count $@ ;;
+			(start) start $@ ;;
+			(stop) stop $@ ;;
+			(*) die BAD_COMMAND $1
 	esac
 }
 
@@ -130,19 +130,22 @@ die(){
 
 add(){
 	local position=-1
-	while ((#)) case $1 {
-		(--) shift; break;;
-		(-i|--insert|--index)
-			(( $# >= 2 )) || die BAD_INDEX ''
-			[[ $2 == (-|)<-> ]] || die BAD_INDEX $2
-			[[ $2 == -* ]] || position=$2
-			shift 2;;
-		(-*) die BAD_OPTION $1;;
-		(*) break;;
+	while (($#)) {
+		case $1 in
+			--) shift; break ;;
+			-i|--insert|--index)
+				(( $# >= 2 )) || die BAD_INDEX ''
+				[[ $2 == (-|)<-> ]] || die BAD_INDEX $2
+				[[ $2 == -* ]] || position=$2
+				shift 2 ;;
+			-*) die BAD_OPTION $1 ;;
+			*) break ;;
+		esac
 	}
 	asssert_argc_min_max $# 2 2
 	local payload=$1 destination=$2
-	local job_dir=$JOBS_DIR/$(uuidgen)
+	local job_dir
+	job_dir=$JOBS_DIR/$(uuidgen)
 	mkdir $job_dir
 	ln -s -- ${payload:A} $job_dir/payload
 	print '  Queued  ' > $job_dir/status
@@ -153,7 +156,7 @@ move(){
 	asssert_argc_min_max $# 1 2
 	local link=$QUEUE_DIR/$1 to=${2-1}
 	[[ -L $link ]] || die BAD_INDEX $1
-	(( $to > 0 )) || die BAD_INDEX $to
+	(( to > 0 )) || die BAD_INDEX $to
 	local job_dir=${link:A}
 	rm -- $link
 	add_to_queue $job_dir $to
@@ -167,7 +170,6 @@ remove(){
 list(){
 	asssert_argc_min_max $# 0 0
 	local job_dir
-	local status_line=''
 	for job_dir ( $QUEUE_DIR/*(-/Nn:A) ) print_info_line $job_dir
 }
 
@@ -191,19 +193,19 @@ print_info_line(){
 count(){
 	asssert_argc_min_max $# 0 0
 	local items=($QUEUE_DIR/*(N@))
-	print $#links
+	print $#items
 }
 
 start(){
 	asssert_argc_min_max $# 0 1
-	((#==2)) && move $2
+	(($#==2)) && move $2
 	nohup $0 --daemon >/dev/null 2>&1 </dev/null &
 	exit 0
 }
 
 stop(){
 	asssert_argc_min_max $# 0 0
-	if [[ -r $PID_FILE ]] { kill $(<$PID_FILE) }
+	if [[ -r $PID_FILE ]] { kill "$(<$PID_FILE)" }
 }
 
 asssert_argc_min_max(){
@@ -231,7 +233,6 @@ unlock() {
 
 daemon(){
 	RSYNC_PID=''
-	ACTIVE=''
 	STATUS=-1
 	lock || exit 0
 	trap daemon_cleanup EXIT INT TERM
@@ -241,14 +242,14 @@ daemon(){
 	local payload destination job_status_file runtime_status
 
 	payload=${${:-$JOB/payload}:A}
-	destination=$(<$JOB/destination)
+	destination="$(<$JOB/destination)"
 	runtime_status=$STATUS_DIR/${JOB:t}
 	job_status_file=$JOB/status
-	if [[ -f $job_status_file ! -L $job_status_file ]] {
-		mv $status_link $runtime_status
+	if [[ -f $job_status_file && ! -L $job_status_file ]] {
+		mv $job_status_file $runtime_status
 	}
 	touch $runtime_status
-	ln -sf $runtime_status $status_link
+	ln -sf $runtime_status $job_status_file
 
 	rsync $RSYNC_OPTIONS $payload $destination > $runtime_status 2>&1 &
 	RSYNC_PID=$!
@@ -256,7 +257,7 @@ daemon(){
 	wait $RSYNC_PID
 	STATUS=$?
 	RSYNC_PID=''
-	((STATUS)) || tx_complete $payload_id
+	((STATUS)) || tx_complete $JOB
 }
 
 daemon_cleanup() {
@@ -269,12 +270,12 @@ daemon_cleanup() {
 # move the specified runtime status files back to their jobs dirs
 stash_status_files() {
 	local status_file job_dir
-	for status_file  {
+	for status_file ("$@") {
 		job_dir=$JOBS_DIR/${status_file:t}
 		if [[ -d $job_dir ]] {
 			mv $status_file $job_dir &&
 			mv $job_dir/${job_dir:t} $job_dir/status
-		} else {
+			} else {
 			rm $status_file # has no job
 		}
 	}
@@ -282,7 +283,7 @@ stash_status_files() {
 # move the specified runtime status file back it its job dir, if it exists.
 # $1 can be the job id, the job dir, or the runtime status file
 stash_status() {
-	((#)) || return 0
+	(($#)) || return 0
 	local status_file
 	status_file=$STATUS_DIR/${1:t}
 	[[ -f $status_file ]] || return 0
@@ -306,7 +307,7 @@ add_to_queue(){
 
 	if [[ -n $new_job ]] {
 		new_job=$JOBS_DIR/${new_job:t}
-	} else {
+		} else {
 		position=0
 	}
 
@@ -336,8 +337,8 @@ remove_from_queue(){
 archive_job(){
 	local job_dir=$JOBS_DIR/${1:t}
 	local job_id=${job_dir:t}
-	local outcome_=$2
-	mv $job_dir ${ARCHIVE_DIR}/$(date +%Y-%m%d_%H%M%z_${outcome}_${job_id})
+	local outcome=$2
+	mv $job_dir ${ARCHIVE_DIR}/"$(date +%Y-%m%d_%H%M%z_${outcome}_${job_id})"
 }
 
 get_job(){
